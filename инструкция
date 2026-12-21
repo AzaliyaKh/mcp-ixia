@@ -1,0 +1,50 @@
+в интсрукции пиши так:
+сначала устанвливаем гит.
+winget install --id Git.Git --exact
+git --version
+
+клонируем репо.
+git clone https://github.com/AzaliyaKh/mcp-ixia.git
+
+проверяем версию питона, елси выше 3.10 дальше , если нет то
+python --version
+
+python -m venv .venv
+.venv\Scripts\activate.bat
+python -m pip install -r requirements.txt
+
+потом запускать только
+.venv\Scripts\activate.bat
+
+запсук сервера:
+npx @modelcontextprotocol/inspector "%CD%\.venv\Scripts\python.exe" "%CD%\server.py"
+
+
+
+
+
+проблемки:
+если версия питона старая
+winget install --id Python.Python.3.12 --exact --source winget
+
+py -3.12 -m venv .venv312
+.venv312\Scripts\activate.bat
+python -m pip install -r requirements.txt
+
+если не работает проверяем пути
+where tclsh85.exe
+
+"C:\Program Files (x86)\Ixia\Tcl\8.5.12.0\bin\tclsh85.exe"
+
+package require IxTclNetwork.
+
+lappend auto_path {C:/Program Files (x86)/Ixia/IxNetwork/7.40-GA/TclScripts/lib}
+package require IxTclNetwork
+
+ixNet connect 127.0.0.1 -port 8009 -version 7.40
+set ports [ixNet getList [ixNet getRoot] vport]
+puts "Virtual ports: [llength $ports]"
+puts $ports
+
+
+192.168.10.251
