@@ -1,0 +1,128 @@
+На основе проведённых тестов на реальном шасси (192.168.10.251) в IxNetwork 7.40 базовое управление сессиями, портами и чтение статистики работают стабильно, однако создание трафика с нуля прямыми командами в этой версии ограничено.
+
+Что работает (проверено на железе)
+
+• Подключение и управление конфигурацией: ixNet connect, ixNet disconnect, loadConfig, saveConfig, newConfig работают безотказно (требуют только прямых слешей / в путях Windows).
+• Управление аппаратной частью и портами: чтение списка шасси (availableHardware/chassis), опрос готовности (-state ready), захват виртуальных портов (connectPorts), освобождение портов (releasePorts) и проверка статуса физического линка (-state up/down).
+• Управление запуском трафика и счётчиками: apply, start, stop, сброс статистики (clearStats) и проверка фактической работы генератора через -isTrafficRunning.
+• Чтение статистики: получение списка таблиц (statistics/view), заголовков колонок (-columnCaptions) и значений счётчиков (-rowValues) в Port Statistics и других вьюшках.
+
+Что не работает или имеет критические особенности в версии 7.40
+
+• Создание Traffic Item с нуля через ixNet add $traffic trafficItem: в IxNetwork 7.40 не работает (в отличие от версий 8.x/9.x). Прямое добавление объекта не генерирует внутренние XML-шаблоны потоков, из-за чего apply падает с ошибкой 6305 (Failed to Import Traffic Item). Рабочие потоки должны загружаться из заранее подготовленного .ixncfg (где Traffic Item создан через GUI).
+• Совместная работа GUI и Tcl Server: в 7.40 невозможно подключиться по Tcl к уже открытому окну GUI — сервер работает строго в фоновом (headless) режиме на порту 8009.
+• Смешивание NGPF и Classic протоколов: на портах с NextGen Framework (topology/deviceGroup/ethernet) нельзя создавать старые vport/interface (возникает ошибка 2005).
+• Проверка статуса через $traffic -state: в 7.40 возвращает ::ixNet::OK вместо started/stopped — в MCP для проверки статуса нужно использовать только -isTrafficRunning.
+• Мгновенный захват портов после loadConfig: без цикла ожидания перехода шасси в -state ready команда connectPorts падает с ошибкой 5013.
+
+Итоговая рекомендация для архитектуры MCP
+
+Для стабильной работы AI-агента с IxNetwork 7.40 MCP-инструменты стоит строить по схеме: загрузка базового .ixncfg с готовыми Traffic Item -> ожидание шасси -> захват портов -> модификация атрибутов (размер кадра, битрейт, параметры протоколов) -> commit / apply / start -> парсинг статистики -> releasePorts.
+Нужна ли помощь с проектированием списка инструментов (MCP tools) и обработчиков ошибок (например, автоматический ретрай при кодах 5013 и 6305) для вашего сервера?
+
+
+
+
+
+Главное отличие IxNetwork 7.40 от более современных версий (8.x/9.x) — использование старой объектной модели дерева (pair вместо endpointSet, frameOptions вместо highLevelStream) и отсутствие генерации потоков через прямые Tcl-команды.
+Ниже собрана техническая шпаргалка по всем неожиданным особенностям, которые проявились на вашем железе — сохраните её в документацию проекта, чтобы не тратить время на повторную отладку:
+
+1. Различия в объектной модели трафика (7.40 против 8.x+)
+
+• Нет endpointSet и highLevelStream: В 7.40 внутри trafficItem используются узлы pair (для задания источников/получателей), frameOptions (размер кадра), rateOptions (скорость) и packetOptions (режим отправки).
+• Нет команды ixNet exec generate $ti: В этой версии метод generate существует только для scriptgen, а не для trafficItem.
+• Прямое создание Traffic Item через ixNet add не компилируется: Создание потока с нуля кодом в 7.40 не формирует внутренние XML-шаблоны потоков (Flow Groups), поэтому apply падает с ошибкой 6305 (Failed to Import Traffic Item). Рабочие Traffic Item нужно заранее создавать в GUI и загружать через .ixncfg, а кодом менять только их параметры.
+
+2. Особенности команд и атрибутов в 7.40
+
+• Ложный ответ $traffic -state: В 7.40 запрос ixNet getAttribute $root/traffic -state всегда возвращает ::ixNet::OK вместо started или stopped. Для проверки реальной работы генератора нужно использовать только булев атрибут -isTrafficRunning (true/false).
+• Тройная вложенность в статистике (-rowValues): Команда ixNet getAttribute $page -rowValues возвращает список страниц -> список строк -> список ячеек ({{{col1 col2 ...}}}), а когда порты отключены — может вернуть строку ::ixNet::OK вместо пустого списка. Парсер в MCP должен проверять тип ответа.
+• Несовместимость NGPF и Classic: Если в конфиге используется NextGen Framework (topology/deviceGroup/ethernet), попытка добавить старый интерфейс (vport/interface) вызывает ошибку 2005.
+
+3. Архитектурные и тайминговые правила для MCP-сервера
+
+• Обязательное ожидание готовности шасси: После loadConfig нельзя сразу вызывать connectPorts (будет ошибка 5013). Нужен цикл опроса availableHardware/chassis -state, пока статус не сменится с polling на ready (занимает ~3–4 секунды).
+• Изоляция GUI и Tcl Server: В 7.40 нельзя подключиться к живому окну GUI по порту 8009 — Tcl Server работает строго в фоновом режиме (headless). Чтобы избежать конфликта владения портами, MCP должен вызывать releasePorts по завершении работы.
+• Экранирование путей в Windows: Tcl воспринимает \ как спецсимвол (например, \t превращает в табуляцию), поэтому любые пути к .ixncfg перед передачей в ixNet readFrom нужно конвертировать в формат с прямыми слешами /.
+Нужно ли оформить эту шпаргалку в виде системного промпта / контекста для AI-агента (чтобы сам агент при написании Tcl-запросов не пытался вызывать команды из новых версий IxNetwork)?
+
+
+Для стабильной работы MCP-сервера с IxNetwork 7.40 все Tcl-запросы должны строиться по строгому конвейеру через фоновый Tcl Server (localhost:8009) с использованием сгенерированных через ScriptGen (ixNet serialization) конфигураций.
+Ниже приведён эталонный алгоритм выполнения запросов, подтверждённый на реальном оборудовании.
+
+1. Подготовка и загрузка конфигурации
+
+• Правило путей и сессий: Все пути Windows перед передачей в Tcl переводятся на прямые слеши (/). GUI должен быть закрыт (или порты в нём освобождены), так как Tcl Server работает в изолированном фоновом режиме.
+• Загрузка трафика: Вместо .ixncfg (где Traffic Item в 7.40 может не импортироваться в фоне) надёжнее загружать сгенерированный через ScriptGen (ixNet serialization) .tcl-файл:tcl
+ixNet disconnect ;# Сбрасываем старую сессию, если скрипт сам делает connect
+source "C:/path/to/IxScriptgen1.tcl"
+Используйте код с осторожностью.
+• Проверка готовности шасси и портов: Перед запуском трафика обязательно убедиться, что шасси в статусе ready, а виртуальные порты (vport) перешли в up.
+
+2. Изменение параметров и применение (на примере размера кадра)
+
+• Точный путь к размеру фрейма: В сгенерированной конфигурации 7.40 используется узел highLevelStream:1/frameSize с атрибутом -fixedSize.
+• Обязательная связка commit + apply: Любое изменение параметров вступает в силу на оборудовании только после коммита и переприменения трафика:tcl
+set traffic "[string trimright [ixNet getRoot] /]/traffic"
+set ti [lindex [ixNet getList $traffic trafficItem] 0]
+set frameObj "$ti/highLevelStream:1/frameSize"
+
+ixNet setAttribute $frameObj -fixedSize 64
+ixNet commit
+ixNet exec apply $traffic
+Используйте код с осторожностью.
+
+3. Прогон трафика и проверка состояния
+
+• Сброс счётчиков и замер: Перед каждым запуском очищать статистику (clearStats), затем запускать, выдерживать паузу и останавливать:tcl
+ixNet exec clearStats
+after 1000
+ixNet exec start $traffic
+after 3000
+ixNet exec stop $traffic
+after 1000 ;# Пауза для завершения приёма последних кадров
+Используйте код с осторожностью.
+• Проверка статуса: Использовать только атрибут ixNet getAttribute $traffic -isTrafficRunning (true / false), так как -state в 7.40 всегда возвращает ::ixNet::OK.
+
+4. Сбор статистики и завершение работы
+
+• Источник метрик: В фоновом режиме вьюшка Flow Statistics может возвращать нули без принудительной активации, поэтому основным и самым надёжным источником для парсера MCP является Port Statistics (индекс 5 — Frames Tx., индекс 6 — Valid Frames Rx., индекс 11 — Bytes Tx.).
+• Освобождение ресурсов: После завершения серии тестов обязательно освобождать порты на шасси (ixNet exec releasePorts [ixNet getList [ixNet getRoot] vport]), чтобы не блокировать стенд для других пользователей.
+
+тест 
+% # 1. Сбрасываем статистику и делаем короткий прогон трафика на 3 секунды
+% puts "ClearStats: [ixNet exec clearStats]"
+ClearStats: ::ixNet::OK
+% after 1000
+% puts "Start: [ixNet exec start $traffic]"
+Start: ::ixNet::OK
+% after 3000
+% puts "Stop: [ixNet exec stop $traffic]"
+Stop: ::ixNet::OK
+% after 1000
+%
+% # 2. Читаем метрики по потокам (Flow Statistics) и по портам (Port Statistics)
+% foreach viewName {"Flow Statistics" "Port Statistics"} {
+    set targetView ""
+    foreach v [ixNet getList [ixNet getRoot]/statistics view] {
+        if {[ixNet getAttribute $v -caption] eq $viewName} {
+            set targetView $v
+            break
+        }
+    }
+    if {$targetView ne ""} {
+        puts "\n=== $viewName ==="
+        puts "Columns: [ixNet getAttribute $targetView/page -columnCaptions]"
+        puts "Rows: [ixNet getAttribute $targetView/page -rowValues]"
+    }
+}
+
+=== Flow Statistics ===
+Columns: {Tx Port} {Rx Port} {Traffic Item} {Flow Group} {Tx Frames} {Rx Frames} {Frames Delta} {Loss %} {Tx Frame Rate} {Rx Frame Rate} {Tx L1 Rate (bps)} {Rx L1 Rate (bps)} {Rx Bytes} {Tx Rate (Bps)} {Rx Rate (Bps)} {Tx Rate (bps)} {Rx Rate (bps)} {Tx Rate (Kbps)} {Rx Rate (Kbps)} {Tx Rate (Mbps)} {Rx Rate (Mbps)} {Store-Forward Avg Latency (ns)} {Store-Forward Min Latency (ns)} {Store-Forward Max Latency (ns)} {First TimeStamp} {Last TimeStamp}
+Rows: {{{Ethernet - 001} {Ethernet - 002} {Traffic Item 1} {Traffic Item 1-EndpointSet-1 - Flow Group 0001} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} {} {} {} {}}}
+
+=== Port Statistics ===
+Columns: {Stat Name} {Port Name} {Duplex Mode} {Line Speed} {Link State} {Frames Tx.} {Valid Frames Rx.} {Frames Tx. Rate} {Valid Frames Rx. Rate} {Data Integrity Frames Rx.} {Data Integrity Errors} {Bytes Tx.} {Bytes Rx.} {Bits Sent} {Bits Received} {Bytes Tx. Rate} {Tx. Rate (bps)} {Tx. Rate (Kbps)} {Tx. Rate (Mbps)} {Bytes Rx. Rate} {Rx. Rate (bps)} {Rx. Rate (Kbps)} {Rx. Rate (Mbps)} {Scheduled Frames Tx.} {Scheduled Frames Tx. Rate} Collisions {Control Frames Tx} {Control Frames Rx} {Ethernet OAM Information PDUs Sent} {Ethernet OAM Information PDUs Received} {Ethernet OAM Event Notification PDUs Received} {Ethernet OAM Loopback Control PDUs Received} {Ethernet OAM Organisation PDUs Received} {Ethernet OAM Variable Request PDUs Received} {Ethernet OAM Variable Response Received} {Ethernet OAM Unsupported PDUs Received} {Rx Pause Priority Group 0 Frames} {Rx Pause Priority Group 1 Frames} {Rx Pause Priority Group 2 Frames} {Rx Pause Priority Group 3 Frames} {Rx Pause Priority Group 4 Frames} {Rx Pause Priority Group 5 Frames} {Rx Pause Priority Group 6 Frames} {Rx Pause Priority Group 7 Frames} {Misdirected Packet Count} {CRC Errors}
+Rows: {{192.168.10.251/Card05/Port13 {Ethernet - 001} Full {1000 Mbps} {Link Up} 377007 1 148811 0 0 0 24128448 64 193027584 512 9523888 76191104 76191,104 76,191 0 0 0 0 377007 148811 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0}} {{192.168.10.251/Card05/Port14 {Ethernet - 002} Full {1000 Mbps} {Link Up} 0 1 0 0 0 0 0 64 0 512 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0}}
+%
+%

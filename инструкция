@@ -41,10 +41,10 @@ package require IxTclNetwork.
 lappend auto_path {C:/Program Files (x86)/Ixia/IxNetwork/7.40-GA/TclScripts/lib}
 package require IxTclNetwork
 
-ixNet connect 127.0.0.1 -port 8009 -version 7.40
-set ports [ixNet getList [ixNet getRoot] vport]
-puts "Virtual ports: [llength $ports]"
-puts $ports
+ixNet connect localhost -port 8009
+
+# Загружаем ваш конфиг
+ixNet exec loadConfig [ixNet readFrom "C:/Users/shifu/Desktop/test_config.ixncfg"]
 
 
 192.168.10.251
