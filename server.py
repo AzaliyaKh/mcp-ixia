@@ -14,11 +14,14 @@ IXNETWORK_LIB = os.getenv("IXNETWORK_TCL_LIB", str(IXIA / "IxNetwork/7.40-GA/Tcl
 IXNETWORK_HOST = "127.0.0.1"
 IXNETWORK_PORT = os.getenv("IXNETWORK_PORT", "8009")
 SCRIPT = Path(__file__).with_name("list_ports.tcl").resolve()
-SWEEP_LOCK = Lock()
+SESSION_WRITE_LOCK = Lock()
 
 mcp = FastMCP(
     "IxNetwork 7.40",
-    instructions="Read ports, chassis and statistics from the local IxNetwork 7.40 session over Tcl.",
+    instructions=(
+        "Load configurations and inspect ports, chassis and statistics in the local IxNetwork 7.40 session. "
+        "Use list_chassis and get_port_states to check hardware readiness after loading."
+    ),
 )
 
 
@@ -47,7 +50,15 @@ def run_tcl(operation: str, *args: str, timeout: int = 30) -> list[list[str]]:
             raise ToolError(
                 "The sweep timed out. Check traffic and the applied frame size in IxNetwork."
             ) from error
-        raise ToolError(f"Tcl timed out. Check {IXNETWORK_HOST}:{IXNETWORK_PORT}.") from error
+        if operation == "load_config":
+            raise ToolError(
+                "Configuration load timed out. Its outcome is unknown. "
+                "Check the active configuration in IxNetwork before retrying."
+            ) from error
+        raise ToolError(
+            f"Tcl operation {operation} timed out after {timeout} seconds at "
+            f"{IXNETWORK_HOST}:{IXNETWORK_PORT}. Check the Tcl Server and the IxNetwork session."
+        ) from error
 
     if result.returncode:
         details = result.stderr.strip() or f"Tcl exited with code {result.returncode}."
@@ -103,7 +114,7 @@ class Statistics(TypedDict):
 
 @mcp.tool(annotations=READ_ONLY)
 def get_statistics(view_id: str) -> Statistics:
-    """Read the current page of a statistics view. Use an ID from list_stat_views."""
+    """Read a statistics page by ID from list_stat_views or by exact, unique caption."""
     columns, *rows = run_tcl("get_statistics", view_id)
     return {"columns": columns, "rows": rows}
 
@@ -159,6 +170,33 @@ def get_flow_metrics() -> list[dict[str, str | int | float | None]]:
 
 # SET tools
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False))
+def load_config(path: str) -> dict[str, bool | str]:
+    """Replace the current IxNetwork configuration with a local .ixncfg file.
+
+    Provide an absolute path on the computer running this MCP server. Traffic must be stopped.
+    After loading, use list_chassis and get_port_states to check hardware readiness.
+    """
+    config = Path(path)
+    if not config.is_absolute() or config.suffix.lower() != ".ixncfg":
+        raise ToolError("Provide an absolute path to a local .ixncfg file.")
+    try:
+        if not config.is_file():
+            raise ToolError(f"Configuration file not found: {config}")
+    except (OSError, ValueError) as error:
+        raise ToolError(f"Cannot access configuration file: {config}") from error
+
+    config_path = config.as_posix()
+    if not SESSION_WRITE_LOCK.acquire(blocking=False):
+        raise ToolError("Another IxNetwork write operation is already running in this MCP process.")
+    try:
+        # ASCII transport preserves Unicode paths with the Windows Tcl 8.5 executable.
+        run_tcl("load_config", config_path.encode("utf-8").hex(), timeout=60)
+    finally:
+        SESSION_WRITE_LOCK.release()
+    return {"loaded": True, "path": config_path}
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False))
 def run_frame_size_sweep(
     frame_sizes: list[int],
     duration_seconds: int = 3,
@@ -173,8 +211,8 @@ def run_frame_size_sweep(
     if not 3 <= duration_seconds <= 30 or not 0 <= max_loss_percent <= 100:
         raise ToolError("Duration must be 3–30 seconds and loss threshold must be 0–100 percent.")
 
-    if not SWEEP_LOCK.acquire(blocking=False):
-        raise ToolError("Another sweep is already running in this MCP process.")
+    if not SESSION_WRITE_LOCK.acquire(blocking=False):
+        raise ToolError("Another IxNetwork write operation is already running in this MCP process.")
     try:
         rows = run_tcl(
             "run_frame_size_sweep",
@@ -183,7 +221,7 @@ def run_frame_size_sweep(
             timeout=60 + len(frame_sizes) * (duration_seconds + 35),
         )
     finally:
-        SWEEP_LOCK.release()
+        SESSION_WRITE_LOCK.release()
 
     trials = []
     for size, tx, rx, tx_bytes in rows:

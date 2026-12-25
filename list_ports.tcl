@@ -176,6 +176,14 @@ proc run_query {operation args} {
     set root [string trimright [query getRoot] /]
     set viewId [lindex $args 0]
     switch -- $operation {
+        load_config {
+            if {[traffic_running "$root/traffic"]} {
+                error "Traffic is running. Stop it before loading a configuration."
+            }
+            set path [encoding convertfrom utf-8 [binary format H* [lindex $args 0]]]
+            set source [query readFrom $path]
+            require_ok exec loadConfig $source
+        }
         run_frame_size_sweep {
             run_sweep $root [lindex $args 0] [lrange $args 1 end]
         }
@@ -208,7 +216,17 @@ proc run_query {operation args} {
         get_statistics {
             set views [query getList "${root}/statistics" view]
             if {[lsearch -exact $views $viewId] < 0} {
-                error "Statistics view not found. Use an ID from list_stat_views."
+                set matches {}
+                foreach view $views {
+                    if {[query getAttribute $view -caption] eq $viewId} { lappend matches $view }
+                }
+                if {[llength $matches] == 0} {
+                    error "Statistics view not found: $viewId. Use an ID from list_stat_views."
+                }
+                if {[llength $matches] > 1} {
+                    error "Statistics caption is ambiguous: $viewId. Use an ID from list_stat_views."
+                }
+                set viewId [lindex $matches 0]
             }
             set page "$viewId/page"
             set columns [query getAttribute $page -columnCaptions]
